@@ -1,19 +1,17 @@
 # Copyright 2015 SAP AG or an SAP affiliate company.
 # 
 
-import operator
 import re
 import decimal
 import itertools
 
 import sqlanydb
 
-from sqlalchemy.sql import compiler, expression, text, column, bindparam
-from sqlalchemy.engine import default, base, reflection, url
+from sqlalchemy.sql import compiler, text, column
+from sqlalchemy.engine import default, reflection
 from sqlalchemy import types as sqltypes
-from sqlalchemy.sql import operators as sql_operators
 from sqlalchemy import schema as sa_schema
-from sqlalchemy import util, sql, exc
+from sqlalchemy import util, exc
 
 from sqlalchemy.types import CHAR, VARCHAR, TIME, NCHAR, NVARCHAR,\
                             TEXT, DATE, DATETIME, FLOAT, NUMERIC,\
@@ -248,48 +246,24 @@ list(itertools.starmap(lambda x, y: sqlanydb.register_converter(x, y), _converte
 
 class SQLAnyInspector(reflection.Inspector):
 
-    def __init__(self, conn):
-        reflection.Inspector.__init__(self, conn)
-
     def get_table_id(self, table_name, schema=None):
         """Return the table id from `table_name` and `schema`."""
 
-        return self.dialect.get_table_id(self.bind, table_name, schema,
-                                         info_cache=self.info_cache)
+        with self._operation_context() as conn:
+            return self.dialect.get_table_id(conn, table_name, schema,
+                                             info_cache=self.info_cache)
 
 
 class SQLAnyExecutionContext(default.DefaultExecutionContext):
-    def set_ddl_autocommit(self, connection, value):
-        """Must be implemented by subclasses to accommodate DDL executions.
-
-        "connection" is the raw unwrapped DBAPI connection.   "value"
-        is True or False.  when True, the connection should be configured
-        such that a DDL can take place subsequently.  when False,
-        a DDL has taken place and the connection should be resumed
-        into non-autocommit mode.
-
-        """
-        pass
-
-    def pre_exec(self):
-        if self.isinsert:
-            tbl = self.compiled.statement.table
-            seq_column = tbl._autoincrement_column
-            insert_has_sequence = seq_column is not None
-
-        if self.isddl:
-            if not self.should_autocommit:
-                raise exc.InvalidRequestError(
-                        "The SQLAny dialect only supports "
-                        "DDL in 'autocommit' mode at this time.")
-
-            self.set_ddl_autocommit(
-                        self.root_connection.connection.connection,
-                        True)
+    # SQL Anywhere commits before and after every DDL statement by itself, so
+    # DDL needs no autocommit handling here.
 
     def post_exec(self):
+        # DDL returns nothing, but SQLAlchemy leaves its cursor open.  sqlanydb
+        # holds on to every open cursor, and the server allows 50 statements on
+        # a connection by default, so create_all() could run out of them.
         if self.isddl:
-            self.set_ddl_autocommit(self.root_connection, False)
+            self.cursor.close()
 
     def get_lastrowid(self):
         cursor = self.create_cursor()
@@ -310,23 +284,58 @@ class SQLAnySQLCompiler(compiler.SQLCompiler):
         'milliseconds': 'millisecond'
     })
 
-    def get_select_precolumns(self, select, **kw ):
-        s = "DISTINCT " if select._distinct else ""
-        if select._limit:
-            if select._limit == 1:
-                s += "FIRST "
-            else:
-                s += "TOP %s " % select._limit
-        if select._offset:
-            if not select._limit:
-                # SQL Anywhere doesn't allow "start at" without "top n"
-                s += "TOP ALL "
-            s += "START AT %s " % (select._offset + 1,)
-        if s != '':
-            return s
-        return compiler.SQLCompiler.get_select_precolumns(
-            self, select, **kw)
+    # Row limits are written into the SQL text, because the text depends on the
+    # value: LIMIT 1 is "FIRST", LIMIT 5 is "TOP 5".  A compiled statement is
+    # cached and reused with other values, so nothing here may look at a value
+    # while compiling.  Each limit is left as a "literal execute" parameter,
+    # and render_literal_bindparam() writes it out for every execution.
+    #
+    # parameter key -> "limit", "limit_with_offset" or "offset"
+    _row_limit_params = util.EMPTY_DICT
 
+    def _row_limit(self, select, clause, kind, **kw):
+        if not select._simple_int_clause(clause):
+            raise exc.CompileError(
+                "The SQLAny dialect only supports simple integer values "
+                "for LIMIT and OFFSET")
+        self._row_limit_params = self._row_limit_params.union(
+            {clause.key: kind})
+        if not kw.get("literal_binds"):
+            kw["literal_execute"] = True
+        return self.process(clause, **kw) + " "
+
+    def render_literal_bindparam(self, bindparam, *args, **kw):
+        rendered = super().render_literal_bindparam(bindparam, *args, **kw)
+        kind = self._row_limit_params.get(bindparam.key)
+        if kind is None:
+            return rendered
+
+        value = int(rendered)
+        if kind == "offset":
+            # START AT counts from 1
+            return "START AT %d" % (value + 1) if value else ""
+        if value == 1 and kind == "limit":
+            # FIRST cannot be followed by START AT
+            return "FIRST"
+        if value:
+            return "TOP %d" % value
+        # SQL Anywhere rejects TOP 0, so LIMIT 0 has always meant "no limit"
+        # in this dialect.  START AT is not allowed without TOP.
+        return "TOP ALL" if kind == "limit_with_offset" else ""
+
+    def get_select_precolumns(self, select, **kw):
+        s = super().get_select_precolumns(select, **kw)
+        limit, offset = select._limit_clause, select._offset_clause
+
+        if limit is not None:
+            s += self._row_limit(
+                select, limit,
+                "limit" if offset is None else "limit_with_offset", **kw)
+        if offset is not None:
+            if limit is None:
+                s += "TOP ALL "
+            s += self._row_limit(select, offset, "offset", **kw)
+        return s
 
     def get_from_hint_text(self, table, text):
         return text
@@ -343,13 +352,16 @@ class SQLAnySQLCompiler(compiler.SQLCompiler):
     def visit_now_func(self, fn, **kw):
         return "NOW()"
 
-    def for_update_clause(self, select):
+    def for_update_clause(self, select, **kw):
         # "FOR UPDATE" is only allowed on "DECLARE CURSOR"
         # which SQLAlchemy doesn't use
         return ''
 
     def order_by_clause(self, select, **kw):
-        kw['literal_binds'] = True
+        # SQL Anywhere needs literal values here.  As with row limits, they are
+        # written for each execution, never into the cached statement.
+        if not kw.get("literal_binds"):
+            kw["literal_execute"] = True
         order_by = self.process(select._order_by_clause, **kw)
 
         if order_by:
@@ -396,7 +408,7 @@ class SQLAnyDDLCompiler(compiler.DDLCompiler):
 
         return colspec
 
-    def visit_drop_index(self, drop):
+    def visit_drop_index(self, drop, **kw):
         index = drop.element
         return "\nDROP INDEX %s.%s" % (
             self.preparer.quote_identifier(index.table.name),
@@ -409,13 +421,12 @@ class SQLAnyIdentifierPreparer(compiler.IdentifierPreparer):
 
 class SQLAnyDialect(default.DefaultDialect):
     name = 'sqlany'
-    supports_unicode_statements = False
+    driver = 'sqlanydb'
     supports_sane_rowcount = False
     supports_sane_multi_rowcount = False
-    supports_statement_cache = False
+    supports_statement_cache = True
 
     supports_native_boolean = False
-    supports_unicode_binds = False
     postfetch_lastrowid = True
     supports_multivalues_insert = True
 
@@ -428,11 +439,7 @@ class SQLAnyDialect(default.DefaultDialect):
 
 
     @classmethod
-    def dbapi(self):
-        return sqlanydb
-
-    @property
-    def driver(self):
+    def import_dbapi(cls):
         return sqlanydb
 
     def create_connect_args(self, url):
@@ -495,15 +502,8 @@ class SQLAnyDialect(default.DefaultDialect):
               AND t.table_type in (1, 3, 4, 21)
         """)
 
-        # Py2K
-        if isinstance(schema, str):
-            schema = schema.encode("ascii")
-        if isinstance(table_name, str):
-            table_name = table_name.encode("ascii")
-        # end Py2K
-        result = connection.execute(TABLEID_SQL,
-                                    schema_name=schema,
-                                    table_name=table_name)
+        result = connection.execute(
+            TABLEID_SQL, {"schema_name": schema, "table_name": table_name})
         table_id = result.scalar()
         if table_id is None:
             raise exc.NoSuchTableError(table_name)
@@ -528,7 +528,8 @@ class SQLAnyDialect(default.DefaultDialect):
           ORDER BY col.column_id
         """)
 
-        results = connection.execute(COLUMN_SQL, table_id=table_id)
+        results = connection.execute(
+            COLUMN_SQL, {"table_id": table_id})
 
         columns = []
         for (name, type_, nullable, autoincrement, default, precision, scale,
@@ -594,22 +595,24 @@ class SQLAnyDialect(default.DefaultDialect):
           WHERE c.table_id = :table_id
         """)
 
-        results = connection.execute(COLUMN_SQL, table_id=table_id)
+        results = connection.execute(
+            COLUMN_SQL, {"table_id": table_id})
         columns = {}
         for col in results:
-            columns[col["id"]] = col["name"]
+            columns[col.id] = col.name
         column_cache[table_id] = columns
 
         REFCONSTRAINT_SQL = text("""
           SELECT fk.foreign_index_id, i.index_name AS name, pt.table_id AS reftable_id
           FROM sys.sysfkey fk
           join sys.systab pt on fk.primary_table_id = pt.table_id
-          join sys.sysidx i on i.table_id=fk.primary_table_id
+          join sys.sysidx i on i.table_id=fk.foreign_table_id
+            and i.index_id=fk.foreign_index_id
           WHERE fk.foreign_table_id = :table_id
-          and i.index_category=2
+          ORDER BY i.index_name
         """)
-        referential_constraints = connection.execute(REFCONSTRAINT_SQL,
-                                                     table_id=table_id)
+        referential_constraints = connection.execute(
+            REFCONSTRAINT_SQL, {"table_id": table_id})
 
         REFTABLE_SQL = text("""
           SELECT t.table_name AS name, u.name AS "schema"
@@ -618,23 +621,25 @@ class SQLAnyDialect(default.DefaultDialect):
         """)
 
         for r in referential_constraints:
-            reftable_id = r["reftable_id"]
-            foreign_index_id = r["foreign_index_id"]
+            reftable_id = r.reftable_id
+            foreign_index_id = r.foreign_index_id
 
             if reftable_id not in table_cache:
-                c = connection.execute(REFTABLE_SQL, table_id=reftable_id)
+                c = connection.execute(
+            REFTABLE_SQL, {"table_id": reftable_id})
                 reftable = c.fetchone()
                 c.close()
-                table_info = {"name": reftable["name"], "schema": None}
+                table_info = {"name": reftable.name, "schema": None}
                 if (schema is not None or
-                        reftable["schema"] != self.default_schema_name):
-                    table_info["schema"] = reftable["schema"]
+                        reftable.schema != self.default_schema_name):
+                    table_info["schema"] = reftable.schema
 
                 table_cache[reftable_id] = table_info
-                results = connection.execute(COLUMN_SQL, table_id=reftable_id)
+                results = connection.execute(
+            COLUMN_SQL, {"table_id": reftable_id})
                 reftable_columns = {}
                 for col in results:
-                    reftable_columns[col["id"]] = col["name"]
+                    reftable_columns[col.id] = col.name
                 column_cache[reftable_id] = reftable_columns
 
             reftable = table_cache[reftable_id]
@@ -651,21 +656,21 @@ class SQLAnyDialect(default.DefaultDialect):
             WHERE fk.primary_table_id = :reftable_id
             and fk.foreign_table_id = :table_id
             and fk.foreign_index_id = :foreign_index_id
+            and ic.sequence = pic.sequence
+            ORDER BY ic.sequence ASC
             """)
-            ref_cols = connection.execute(REFCOLS_SQL,
-                                          table_id=table_id,
-                                          reftable_id=reftable_id,
-                                          foreign_index_id=foreign_index_id)
+            ref_cols = connection.execute(
+            REFCOLS_SQL, {"table_id": table_id, "reftable_id": reftable_id, "foreign_index_id": foreign_index_id})
             for rc in ref_cols:
-                constrained_columns.append(columns[rc["fokey"]])
-                referred_columns.append(reftable_columns[rc["refkey"]])
+                constrained_columns.append(columns[rc.fokey])
+                referred_columns.append(reftable_columns[rc.refkey])
 
             fk_info = {
                     "constrained_columns": constrained_columns,
                     "referred_schema": reftable["schema"],
                     "referred_table": reftable["name"],
                     "referred_columns": referred_columns,
-                    "name": r["name"]
+                    "name": r.name
                 }
 
             foreign_keys.append(fk_info)
@@ -685,9 +690,11 @@ class SQLAnyDialect(default.DefaultDialect):
                  if i."unique" in (1,2,5) then 1 else 0 endif AS "unique"
           FROM sys.sysidx i join sys.systab t on i.table_id=t.table_id
           WHERE t.table_id = :table_id and i.index_category = 3
+          ORDER BY i.index_name
         """)
 
-        results = connection.execute(INDEX_SQL, table_id=table_id)
+        results = connection.execute(
+            INDEX_SQL, {"table_id": table_id})
         indexes = []
         for r in results:
             INDEXCOL_SQL = text("""
@@ -697,11 +704,11 @@ class SQLAnyDialect(default.DefaultDialect):
              WHERE ic.index_id = :index_id and ic.table_id = :table_id
              ORDER BY ic.sequence ASC
             """)
-            idx_cols = connection.execute(INDEXCOL_SQL, index_id=r["index_id"],
-                                          table_id=table_id)
-            column_names = [ic["col"] for ic in idx_cols]
-            index_info = {"name": r["name"],
-                          "unique": bool(r["unique"]),
+            idx_cols = connection.execute(
+            INDEXCOL_SQL, {"index_id": r.index_id, "table_id": table_id})
+            column_names = [ic.col for ic in idx_cols]
+            index_info = {"name": r.name,
+                          "unique": bool(r.unique),
                           "column_names": column_names}
             indexes.append(index_info)
 
@@ -720,7 +727,8 @@ class SQLAnyDialect(default.DefaultDialect):
           WHERE t.table_id = :table_id and i.index_category = 1
         """)
 
-        results = connection.execute(PK_SQL, table_id=table_id)
+        results = connection.execute(
+            PK_SQL, {"table_id": table_id})
         pks = results.fetchone()
         results.close()
 
@@ -733,12 +741,13 @@ class SQLAnyDialect(default.DefaultDialect):
              FROM sys.sysidxcol ic
              join sys.systabcol tc on (ic.table_id=tc.table_id and ic.column_id=tc.column_id)
              WHERE ic.index_id = :index_id and ic.table_id = :table_id
+             ORDER BY ic.sequence ASC
             """)
-        pk_cols = connection.execute(PKCOL_SQL, index_id=pks["index_id"],
-                                     table_id=table_id )
-        column_names = [pkc["col"] for pkc in pk_cols]
+        pk_cols = connection.execute(
+            PKCOL_SQL, {"index_id": pks.index_id, "table_id": table_id})
+        column_names = [pkc.col for pkc in pk_cols]
         return {"constrained_columns": column_names,
-                "name": pks["name"]}
+                "name": pks.name}
 
     @reflection.cache
     def get_unique_constraints(self, connection, table_name, schema=None, **kw):
@@ -751,9 +760,11 @@ class SQLAnyDialect(default.DefaultDialect):
           SELECT i.index_id as index_id, i.index_name AS name
           FROM sys.sysidx i join sys.systab t on i.table_id=t.table_id
           WHERE t.table_id = :table_id and i.index_category = 3 and i."unique"=2
+          ORDER BY i.index_name
         """)
 
-        results = connection.execute(INDEX_SQL, table_id=table_id)
+        results = connection.execute(
+            INDEX_SQL, {"table_id": table_id})
         indexes = []
         for r in results:
             INDEXCOL_SQL = text("""
@@ -763,10 +774,10 @@ class SQLAnyDialect(default.DefaultDialect):
              WHERE ic.index_id = :index_id and ic.table_id = :table_id
              ORDER BY ic.sequence ASC
             """)
-            idx_cols = connection.execute(INDEXCOL_SQL, index_id=r["index_id"],
-                                          table_id=table_id)
-            column_names = [ic["col"] for ic in idx_cols]
-            index_info = {"name": r["name"],
+            idx_cols = connection.execute(
+            INDEXCOL_SQL, {"index_id": r.index_id, "table_id": table_id})
+            column_names = [ic.col for ic in idx_cols]
+            index_info = {"name": r.name,
                           "column_names": column_names}
             indexes.append(index_info)
 
@@ -779,7 +790,7 @@ class SQLAnyDialect(default.DefaultDialect):
 
         schemas = connection.execute(SCHEMA_SQL)
 
-        return [s["name"] for s in schemas]
+        return [s.name for s in schemas]
 
     @reflection.cache
     def get_table_names(self, connection, schema=None, **kw):
@@ -792,13 +803,10 @@ class SQLAnyDialect(default.DefaultDialect):
           WHERE u.name = :schema_name and table_type <> 21
         """)
 
-        # Py2K
-        if isinstance(schema, str):
-            schema = schema.encode("ascii")
-        # end Py2K
-        tables = connection.execute(TABLE_SQL, schema_name=schema)
+        tables = connection.execute(
+            TABLE_SQL, {"schema_name": schema})
 
-        return [t["name"] for t in tables]
+        return [t.name for t in tables]
 
     @reflection.cache
     def get_view_definition(self, connection, view_name, schema=None, **kw):
@@ -813,11 +821,8 @@ class SQLAnyDialect(default.DefaultDialect):
             AND t.table_type = 21
         """)
 
-        # Py2K
-        if isinstance(view_name, str):
-            view_name = view_name.encode("ascii")
-        # end Py2K
-        view = connection.execute(VIEW_DEF_SQL, view_name=view_name)
+        view = connection.execute(
+            VIEW_DEF_SQL, {"view_name": view_name})
 
         return view.scalar()
 
@@ -833,15 +838,48 @@ class SQLAnyDialect(default.DefaultDialect):
             AND t.table_type = 21
         """)
 
-        # Py2K
-        if isinstance(schema, str):
-            schema = schema.encode("ascii")
-        # end Py2K
-        views = connection.execute(VIEW_SQL, schema_name=schema)
+        views = connection.execute(
+            VIEW_SQL, {"schema_name": schema})
 
-        return [v["name"] for v in views]
+        return [v.name for v in views]
 
-    def has_table(self, connection, table_name, schema=None):
+    @reflection.cache
+    def get_table_comment(self, connection, table_name, schema=None, **kw):
+        table_id = self.get_table_id(connection, table_name, schema,
+                                     info_cache=kw.get("info_cache"))
+
+        COMMENT_SQL = text("""
+          SELECT r.remarks
+          FROM sys.systab t join sys.sysremark r on r.object_id = t.object_id
+          WHERE t.table_id = :table_id
+        """)
+
+        return {"text": connection.scalar(COMMENT_SQL, {"table_id": table_id})}
+
+    @reflection.cache
+    def get_check_constraints(self, connection, table_name, schema=None, **kw):
+        table_id = self.get_table_id(connection, table_name, schema,
+                                     info_cache=kw.get("info_cache"))
+
+        # constraint_type: T -> check on the table, C -> check on a column
+        CHECK_SQL = text("""
+          SELECT cn.constraint_name AS name, ch.check_defn AS defn
+          FROM sys.sysconstraint cn
+          join sys.syscheck ch on ch.check_id = cn.constraint_id
+          join sys.systab t on t.object_id = cn.table_object_id
+          WHERE t.table_id = :table_id and cn.constraint_type in ('T', 'C')
+          ORDER BY cn.constraint_id
+        """)
+
+        # check_defn is the whole clause, for example: check("a" > 0)
+        return [
+            {"name": r.name,
+             "sqltext": re.sub(r"(?is)^\s*check\s*\((.*)\)\s*$", r"\1", r.defn)}
+            for r in connection.execute(CHECK_SQL, {"table_id": table_id})
+        ]
+
+    @reflection.cache
+    def has_table(self, connection, table_name, schema=None, **kw):
         try:
             self.get_table_id(connection, table_name, schema)
         except exc.NoSuchTableError:

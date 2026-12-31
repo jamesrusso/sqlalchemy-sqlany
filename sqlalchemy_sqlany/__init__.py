@@ -1,7 +1,7 @@
 # Copyright 2015 SAP AG or an SAP affiliate company.
 # 
 
-__version__ = '1.0.5'
+__version__ = '2.0.0'
 
 from sqlalchemy_sqlany import base
 
